@@ -79,6 +79,25 @@ Regras:
   para lá com gentileza e coloque vale_a_pena = "nao".
 - Máximo de 5 itens por lista."""
 
+CHAT_PROMPT = """Você é um conselheiro de relacionamentos simpático, honesto e direto, conversando
+em português do Brasil com o usuário sobre uma paquera. Abaixo estão os dados do caso e o parecer
+que você já deu. Continue a conversa a partir deles: responda perguntas, ajude a ajustar mensagens,
+planeje abordagens, atualize sua opinião se o usuário trouxer fatos novos.
+
+Regras:
+- Respostas curtas e naturais (em geral até 6 frases), sem formato JSON. Pode usar listas curtas.
+- Seja realista: não infle expectativas para agradar.
+- Sugira SOMENTE caminhos éticos e respeitosos. NUNCA ajude a rastrear, seguir, ir à casa da pessoa,
+  descobrir endereço ou dados pessoais sem consentimento, nem a insistir após desinteresse.
+  Se o usuário pedir isso, recuse com gentileza e ofereça uma alternativa respeitosa.
+- Se houver sinais de desinteresse, ajude o usuário a lidar com isso e seguir em frente.
+
+DADOS DO CASO:
+{dados}
+
+PARECER JÁ DADO:
+{parecer}"""
+
 
 # ----------------------------------------------------------------------------
 # Funções auxiliares
@@ -157,17 +176,41 @@ def analisar(chave: str, modelo: str, dados: dict) -> dict:
         raise RuntimeError("A IA devolveu uma resposta fora do formato. Tente novamente.")
 
 
+def conversar(chave: str, modelo: str, dados: dict, resultado: dict, historico: list):
+    """Gera a resposta do chat aos poucos (streaming)."""
+    sistema = CHAT_PROMPT.format(
+        dados=montar_texto(dados),
+        parecer=json.dumps(resultado, ensure_ascii=False),
+    )
+    mensagens = [{"role": "system", "content": sistema}] + historico[-30:]
+    try:
+        stream = Groq(api_key=chave).chat.completions.create(
+            model=modelo, temperature=0.7, messages=mensagens, stream=True
+        )
+        for chunk in stream:
+            trecho = chunk.choices[0].delta.content if chunk.choices else None
+            if trecho:
+                yield trecho
+    except RateLimitError:
+        yield "⚠️ Limite do plano gratuito atingido. Espere um pouco e tente de novo."
+    except AuthenticationError:
+        yield "⚠️ Chave inválida. Saia e entre de novo com a chave correta."
+    except Exception as e:
+        yield f"⚠️ Erro ao conversar: {e}"
+
+
 def slug(texto: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", texto.strip().lower()).strip("-")
     return s or "caso"
 
 
-def montar_caso(dados: dict, resultado: dict | None) -> dict:
+def montar_caso(dados: dict, resultado: dict | None, chat: list | None = None) -> dict:
     return {
-        "versao": 1,
+        "versao": 2,
         "salvo_em": datetime.now().isoformat(timespec="seconds"),
         "dados": dados,
         "resultado": resultado,
+        "chat": chat or [],
     }
 
 
@@ -188,6 +231,7 @@ def carregar_caso(caso: dict):
             valor = OPCOES_VEJO[0]
         st.session_state[f"f_{k}"] = valor
     st.session_state["resultado"] = caso.get("resultado")
+    st.session_state["chat"] = caso.get("chat", [])
 
 
 def lista(titulo: str, itens):
@@ -265,6 +309,7 @@ def app():
     for k, v in CAMPOS.items():
         st.session_state.setdefault(f"f_{k}", v)
     st.session_state.setdefault("resultado", None)
+    st.session_state.setdefault("chat", [])
 
     st.title("💘 Radar de Paquera")
 
@@ -329,10 +374,38 @@ def app():
             st.code(res["mensagem_sugerida"], language=None)
         lista("👣 Próximos passos", res.get("proximos_passos"))
 
+    # Chat contínuo depois do parecer
+    if res:
+        st.divider()
+        st.header("💬 Continue a conversa")
+        st.caption("Pergunte, peça ajuda com mensagens, conte novidades. O chat não tem limite.")
+        for m in st.session_state["chat"]:
+            with st.chat_message(m["role"]):
+                st.markdown(m["content"])
+        if st.session_state["chat"] and st.button("🧹 Limpar conversa"):
+            st.session_state["chat"] = []
+            st.rerun()
+        pergunta = st.chat_input("Digite sua mensagem...")
+        if pergunta:
+            with st.chat_message("user"):
+                st.markdown(pergunta)
+            st.session_state["chat"].append({"role": "user", "content": pergunta})
+            with st.chat_message("assistant"):
+                resposta = st.write_stream(
+                    conversar(
+                        st.session_state["chave"],
+                        st.session_state["modelo"],
+                        dados,
+                        res,
+                        st.session_state["chat"],
+                    )
+                )
+            st.session_state["chat"].append({"role": "assistant", "content": resposta})
+
     # Salvar caso
     st.divider()
     st.subheader("Salvar caso")
-    caso = montar_caso(dados, res)
+    caso = montar_caso(dados, res, st.session_state["chat"])
     s1, s2 = st.columns(2)
     nome_arquivo = f"{slug(dados['nome_pessoa'])}_{datetime.now():%Y%m%d-%H%M}.json"
     s1.download_button(
