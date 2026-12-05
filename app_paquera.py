@@ -15,14 +15,15 @@ from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
-from groq import AuthenticationError, Groq, RateLimitError
+from groq import AuthenticationError, BadRequestError, Groq, RateLimitError
 
 # ----------------------------------------------------------------------------
 # Configuração
 # ----------------------------------------------------------------------------
 st.set_page_config(page_title="Radar de Paquera", page_icon="💘", layout="centered")
 
-MODELOS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+MODELOS_PADRAO = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+IGNORAR = ("whisper", "orpheus", "guard", "tts", "compound", "embed")
 PASTA_CASOS = Path("casos")
 
 OPCOES_VEJO = [
@@ -92,6 +93,18 @@ def validar_chave(chave: str) -> tuple[bool, str]:
         return False, f"Falha ao validar a chave: {e}"
 
 
+def listar_modelos(chave: str) -> list[str]:
+    """Busca na Groq os modelos de texto disponíveis (evita erro de modelo aposentado)."""
+    try:
+        ids = [m.id for m in Groq(api_key=chave).models.list().data]
+        ids = [i for i in ids if not any(x in i.lower() for x in IGNORAR)]
+        preferidos = [m for m in MODELOS_PADRAO if m in ids]
+        outros = sorted(i for i in ids if i not in preferidos)
+        return (preferidos + outros) or MODELOS_PADRAO
+    except Exception:
+        return MODELOS_PADRAO
+
+
 def montar_texto(d: dict) -> str:
     rotulos = {
         "nome_pessoa": "Nome / apelido da pessoa",
@@ -112,21 +125,29 @@ def montar_texto(d: dict) -> str:
 
 
 def analisar(chave: str, modelo: str, dados: dict) -> dict:
+    cliente = Groq(api_key=chave)
+    mensagens = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": "Dados da paquera:\n" + montar_texto(dados)},
+    ]
     try:
-        resp = Groq(api_key=chave).chat.completions.create(
-            model=modelo,
-            temperature=0.5,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": "Dados da paquera:\n" + montar_texto(dados)},
-            ],
-        )
+        try:
+            resp = cliente.chat.completions.create(
+                model=modelo,
+                temperature=0.5,
+                response_format={"type": "json_object"},
+                messages=mensagens,
+            )
+        except BadRequestError:
+            # alguns modelos não aceitam response_format: tenta sem ele
+            resp = cliente.chat.completions.create(
+                model=modelo, temperature=0.5, messages=mensagens
+            )
     except RateLimitError:
         raise RuntimeError("Limite do plano gratuito atingido. Espere um pouco e tente de novo.")
     except AuthenticationError:
         raise RuntimeError("Chave inválida. Saia e entre de novo com a chave correta.")
-    texto = resp.choices[0].message.content
+    texto = resp.choices[0].message.content or ""
     try:
         return json.loads(texto)
     except json.JSONDecodeError:
@@ -208,7 +229,9 @@ def app():
     # Barra lateral (renderiza antes do formulário para poder carregar casos)
     with st.sidebar:
         st.write(f"Olá, **{st.session_state['usuario']}** 👋")
-        st.session_state["modelo"] = st.selectbox("Modelo", MODELOS)
+        if "modelos" not in st.session_state:
+            st.session_state["modelos"] = listar_modelos(st.session_state["chave"])
+        st.session_state["modelo"] = st.selectbox("Modelo", st.session_state["modelos"])
 
         st.divider()
         st.subheader("Casos salvos")
